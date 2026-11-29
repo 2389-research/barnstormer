@@ -2,8 +2,11 @@
 // ABOUTME: Assembles all API routes, web UI routes, and static file serving into a single Axum Router.
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Path};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
+use include_dir::{Dir, include_dir};
 use std::path::PathBuf;
 use tower_http::services::ServeDir;
 
@@ -12,18 +15,27 @@ use crate::app_state::SharedState;
 use crate::auth::AuthLayer;
 use crate::web;
 
-/// Build the complete Axum router with all routes and shared state.
+/// Build the complete Axum router with embedded web assets.
 /// If `auth_token` is provided, the `AuthLayer` middleware is applied
 /// to protect /api/* routes with bearer token authentication.
 /// If `None`, no authentication is applied (local-only mode).
 pub fn create_router(state: SharedState, auth_token: Option<String>) -> Router {
-    create_router_with_static_dir(state, auth_token, PathBuf::from("static"))
+    build_router(state, auth_token, None)
 }
 
+/// Serve web assets from the supplied directory.
 pub fn create_router_with_static_dir(
     state: SharedState,
     auth_token: Option<String>,
     static_dir: PathBuf,
+) -> Router {
+    build_router(state, auth_token, Some(static_dir))
+}
+
+fn build_router(
+    state: SharedState,
+    auth_token: Option<String>,
+    static_dir: Option<PathBuf>,
 ) -> Router {
     let router = Router::new()
         // Health check
@@ -118,16 +130,28 @@ pub fn create_router_with_static_dir(
         .route(
             "/web/specs/{id}/cards/{card_id}",
             put(web::update_card).delete(web::delete_card),
-        )
-        // Static file serving
-        .nest_service("/static", ServeDir::new(static_dir))
-        .with_state(state);
+        );
+
+    let router = match static_dir {
+        Some(dir) => router.nest_service("/static", ServeDir::new(dir)),
+        None => router.route("/static/{*path}", get(embedded_asset)),
+    }
+    .with_state(state);
 
     if let Some(token) = auth_token {
         router.layer(AuthLayer::new(token))
     } else {
         router
     }
+}
+
+async fn embedded_asset(Path(path): Path<String>) -> Result<impl IntoResponse, StatusCode> {
+    static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../static");
+    let file = ASSETS.get_file(&path).ok_or(StatusCode::NOT_FOUND)?;
+    let mime = mime_guess::from_path(file.path())
+        .first_raw()
+        .unwrap_or("application/octet-stream");
+    Ok(([(header::CONTENT_TYPE, mime)], file.contents()))
 }
 
 /// Health check handler. Returns 200 OK with a simple JSON body.
@@ -143,7 +167,6 @@ mod tests {
     use axum::body::Body;
     use http::Request;
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::tempdir;
     use tower::ServiceExt;
@@ -242,7 +265,7 @@ mod tests {
         fs::create_dir_all(&static_dir).unwrap();
         fs::write(static_dir.join("style.css"), "body { color: red; }\n").unwrap();
 
-        let app = create_router_with_static_dir(test_state(), None, PathBuf::from(&static_dir));
+        let app = create_router_with_static_dir(test_state(), None, static_dir);
         let resp = app
             .oneshot(
                 Request::get("/static/style.css")
@@ -253,5 +276,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"body { color: red; }\n");
     }
 }
