@@ -64,6 +64,46 @@ async fn embedded_server_reports_url_and_shuts_down() {
 }
 
 #[tokio::test]
+async fn default_server_serves_bundled_web_assets() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let _budget_env = EnvGuard::set("BARNSTORMER_TOKEN_BUDGET", None);
+    let temp = tempfile::tempdir().unwrap();
+    let handle = barnstormer_runtime::launch(runtime_options(temp.path().to_path_buf()))
+        .await
+        .unwrap();
+
+    let assets: [(&str, &str, &[u8]); 2] = [
+        (
+            "style.css",
+            "text/css",
+            include_bytes!("../../../static/style.css"),
+        ),
+        (
+            "board.js",
+            "text/javascript",
+            include_bytes!("../../../static/board.js"),
+        ),
+    ];
+    for (name, content_type, expected) in assets {
+        let response = reqwest::get(format!("{}/static/{name}", handle.local_url()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{name}");
+        assert_eq!(response.headers()["content-type"], content_type, "{name}");
+        assert!(
+            response.bytes().await.unwrap().as_ref() == expected,
+            "{name}"
+        );
+    }
+
+    let missing = reqwest::get(format!("{}/static/missing.js", handle.local_url()))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn embedded_server_boots_with_unlimited_token_budget() {
     let _env_guard = ENV_LOCK.lock().await;
     let _budget_env = EnvGuard::set("BARNSTORMER_TOKEN_BUDGET", Some("0"));
