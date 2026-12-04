@@ -85,6 +85,55 @@ impl Default for SpecState {
     }
 }
 
+/// Controls whether applying an event records an inverse on the undo stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoMode {
+    /// Normal application: push an undo entry for reversible mutations.
+    Record,
+    /// Undo replay: apply effects only, never push another undo entry.
+    Suppress,
+}
+
+/// Payloads that may legitimately appear as inverse events during undo replay.
+/// Anything else indicates a new undoable event was added without teaching the
+/// undo path how to reverse it, so it must fail loudly rather than silently
+/// recording another undo entry.
+fn is_inverse_payload(payload: &EventPayload) -> bool {
+    matches!(
+        payload,
+        EventPayload::CardCreated { .. }
+            | EventPayload::CardUpdated { .. }
+            | EventPayload::CardMoved { .. }
+            | EventPayload::CardDeleted { .. }
+            | EventPayload::PhaseTransitioned { .. }
+            | EventPayload::CanvasUpdated { .. }
+            | EventPayload::ContextAttached { .. }
+            | EventPayload::ContextSummarized { .. }
+            | EventPayload::ContextSummarizeFailed { .. }
+            | EventPayload::ContextNotesUpdated { .. }
+            | EventPayload::ContextRemoved { .. }
+            | EventPayload::StreamingDelta { .. }
+            | EventPayload::StreamingToolActivity { .. }
+    )
+}
+
+/// Push an inverse operation when applying a normal (not undo-replay) event.
+/// Takes the stack directly so callers can hold a disjoint mutable borrow of
+/// another state field (e.g. a card being updated).
+fn push_undo(
+    undo_stack: &mut Vec<UndoEntry>,
+    event: &Event,
+    undo_mode: UndoMode,
+    inverse: Vec<EventPayload>,
+) {
+    if undo_mode == UndoMode::Record {
+        undo_stack.push(UndoEntry {
+            event_id: event.event_id,
+            inverse,
+        });
+    }
+}
+
 impl SpecState {
     /// Create an empty SpecState with default lanes.
     pub fn new() -> Self {
@@ -95,6 +144,20 @@ impl SpecState {
     /// is handled to update the corresponding state fields. Undo entries are
     /// pushed for reversible mutations.
     pub fn apply(&mut self, event: &Event) {
+        self.apply_inner(event, UndoMode::Record);
+    }
+
+    /// The single source of truth for event mutation. Both normal application
+    /// and undo replay go through here; the caller decides whether undo entries
+    /// are recorded.
+    fn apply_inner(&mut self, event: &Event, undo_mode: UndoMode) {
+        if undo_mode == UndoMode::Suppress && !is_inverse_payload(&event.payload) {
+            panic!(
+                "event payload {:?} cannot be applied during undo replay; add it to is_inverse_payload",
+                event.payload
+            );
+        }
+
         self.last_event_id = event.event_id;
 
         match &event.payload {
@@ -161,10 +224,7 @@ impl SpecState {
                 let inverse = vec![EventPayload::CardDeleted {
                     card_id: card.card_id,
                 }];
-                self.undo_stack.push(UndoEntry {
-                    event_id: event.event_id,
-                    inverse,
-                });
+                push_undo(&mut self.undo_stack, event, undo_mode, inverse);
                 self.cards.insert(card.card_id, card.clone());
             }
 
@@ -184,10 +244,7 @@ impl SpecState {
                         card_type: card_type.as_ref().map(|_| card.card_type.clone()),
                         refs: refs.as_ref().map(|_| card.refs.clone()),
                     }];
-                    self.undo_stack.push(UndoEntry {
-                        event_id: event.event_id,
-                        inverse,
-                    });
+                    push_undo(&mut self.undo_stack, event, undo_mode, inverse);
 
                     if let Some(t) = title {
                         card.title = t.clone();
@@ -216,10 +273,7 @@ impl SpecState {
                         lane: card.lane.clone(),
                         order: card.order,
                     }];
-                    self.undo_stack.push(UndoEntry {
-                        event_id: event.event_id,
-                        inverse,
-                    });
+                    push_undo(&mut self.undo_stack, event, undo_mode, inverse);
 
                     card.lane = lane.clone();
                     card.order = *order;
@@ -230,10 +284,7 @@ impl SpecState {
             EventPayload::CardDeleted { card_id } => {
                 if let Some(card) = self.cards.remove(card_id) {
                     let inverse = vec![EventPayload::CardCreated { card }];
-                    self.undo_stack.push(UndoEntry {
-                        event_id: event.event_id,
-                        inverse,
-                    });
+                    push_undo(&mut self.undo_stack, event, undo_mode, inverse);
                 }
             }
 
@@ -324,11 +375,22 @@ impl SpecState {
                 let inverse = vec![EventPayload::ContextRemoved {
                     attachment_id: attachment.attachment_id,
                 }];
-                self.undo_stack.push(UndoEntry {
-                    event_id: event.event_id,
-                    inverse,
-                });
-                self.context_attachments.push(attachment.clone());
+                push_undo(&mut self.undo_stack, event, undo_mode, inverse);
+                if undo_mode == UndoMode::Suppress {
+                    // During undo of a ContextRemoved, we get a ContextAttached inverse whose
+                    // attachment_id already exists in state — un-tombstone rather than duplicate.
+                    if let Some(existing) = self
+                        .context_attachments
+                        .iter_mut()
+                        .find(|a| a.attachment_id == attachment.attachment_id)
+                    {
+                        *existing = attachment.clone();
+                    } else {
+                        self.context_attachments.push(attachment.clone());
+                    }
+                } else {
+                    self.context_attachments.push(attachment.clone());
+                }
             }
 
             EventPayload::ContextSummarized {
@@ -372,13 +434,15 @@ impl SpecState {
                     .find(|a| a.attachment_id == *attachment_id)
                 {
                     let prior = att.user_notes.clone().unwrap_or_default();
-                    self.undo_stack.push(UndoEntry {
-                        event_id: event.event_id,
-                        inverse: vec![EventPayload::ContextNotesUpdated {
+                    push_undo(
+                        &mut self.undo_stack,
+                        event,
+                        undo_mode,
+                        vec![EventPayload::ContextNotesUpdated {
                             attachment_id: *attachment_id,
                             notes: prior,
                         }],
-                    });
+                    );
                     att.user_notes = if notes.is_empty() {
                         None
                     } else {
@@ -396,12 +460,14 @@ impl SpecState {
                     // Inverse is ContextAttached with the same attachment (un-removed).
                     let mut restored = att.clone();
                     restored.removed = false;
-                    self.undo_stack.push(UndoEntry {
-                        event_id: event.event_id,
-                        inverse: vec![EventPayload::ContextAttached {
+                    push_undo(
+                        &mut self.undo_stack,
+                        event,
+                        undo_mode,
+                        vec![EventPayload::ContextAttached {
                             attachment: restored,
                         }],
-                    });
+                    );
                     att.removed = true;
                 }
             }
@@ -419,132 +485,7 @@ impl SpecState {
     /// Apply an event's payload effects without pushing undo entries.
     /// Used internally for applying inverse events during undo.
     fn apply_without_undo(&mut self, event: &Event) {
-        match &event.payload {
-            EventPayload::CardCreated { card } => {
-                self.cards.insert(card.card_id, card.clone());
-            }
-            EventPayload::CardUpdated {
-                card_id,
-                title,
-                body,
-                card_type,
-                refs,
-            } => {
-                if let Some(card) = self.cards.get_mut(card_id) {
-                    if let Some(t) = title {
-                        card.title = t.clone();
-                    }
-                    if let Some(b) = body {
-                        card.body = b.clone();
-                    }
-                    if let Some(ct) = card_type {
-                        card.card_type = ct.clone();
-                    }
-                    if let Some(r) = refs {
-                        card.refs = r.clone();
-                    }
-                    card.updated_at = event.timestamp;
-                }
-            }
-            EventPayload::CardMoved {
-                card_id,
-                lane,
-                order,
-            } => {
-                if let Some(card) = self.cards.get_mut(card_id) {
-                    card.lane = lane.clone();
-                    card.order = *order;
-                    card.updated_at = event.timestamp;
-                }
-            }
-            EventPayload::CardDeleted { card_id } => {
-                self.cards.remove(card_id);
-            }
-            EventPayload::PhaseTransitioned { phase } => {
-                self.phase = phase.clone();
-            }
-            EventPayload::CanvasUpdated { content } => {
-                if content.is_empty() {
-                    self.canvas_content = None;
-                } else {
-                    self.canvas_content = Some(content.clone());
-                }
-            }
-            EventPayload::ContextAttached { attachment } => {
-                // During undo of a ContextRemoved, we get a ContextAttached inverse whose
-                // attachment_id already exists in state — un-tombstone rather than duplicate.
-                if let Some(existing) = self
-                    .context_attachments
-                    .iter_mut()
-                    .find(|a| a.attachment_id == attachment.attachment_id)
-                {
-                    *existing = attachment.clone();
-                } else {
-                    self.context_attachments.push(attachment.clone());
-                }
-            }
-            EventPayload::ContextSummarized {
-                attachment_id,
-                summary,
-            } => {
-                if let Some(att) = self
-                    .context_attachments
-                    .iter_mut()
-                    .find(|a| a.attachment_id == *attachment_id)
-                {
-                    att.summary = Some(summary.clone());
-                    // success clears any prior failure on the same attachment
-                    att.summary_error = None;
-                }
-            }
-            EventPayload::ContextSummarizeFailed {
-                attachment_id,
-                reason,
-            } => {
-                if let Some(att) = self
-                    .context_attachments
-                    .iter_mut()
-                    .find(|a| a.attachment_id == *attachment_id)
-                {
-                    att.summary_error = Some(reason.clone());
-                }
-            }
-            EventPayload::ContextNotesUpdated {
-                attachment_id,
-                notes,
-            } => {
-                if let Some(att) = self
-                    .context_attachments
-                    .iter_mut()
-                    .find(|a| a.attachment_id == *attachment_id)
-                {
-                    att.user_notes = if notes.is_empty() {
-                        None
-                    } else {
-                        Some(notes.clone())
-                    };
-                }
-            }
-            EventPayload::ContextRemoved { attachment_id } => {
-                if let Some(att) = self
-                    .context_attachments
-                    .iter_mut()
-                    .find(|a| a.attachment_id == *attachment_id)
-                {
-                    att.removed = true;
-                }
-            }
-            EventPayload::StreamingDelta { .. } => {
-                // Ephemeral — no state mutation
-            }
-            EventPayload::StreamingToolActivity { .. } => {
-                // Ephemeral — no state mutation
-            }
-            // Other event types during undo are applied normally
-            _ => {
-                self.apply(event);
-            }
-        }
+        self.apply_inner(event, UndoMode::Suppress);
     }
 }
 
@@ -867,6 +808,72 @@ mod tests {
             0,
             "undo_stack should be empty after UndoApplied"
         );
+    }
+
+    #[test]
+    fn undo_replay_does_not_record_new_undo_entries() {
+        let mut state = SpecState::new();
+        let spec_id = make_spec_id();
+        let card = Card::new(
+            "idea".to_string(),
+            "Original".to_string(),
+            "human".to_string(),
+        );
+        let card_id = card.card_id;
+
+        state.apply(&make_event(1, spec_id, EventPayload::CardCreated { card }));
+        state.apply(&make_event(
+            2,
+            spec_id,
+            EventPayload::CardUpdated {
+                card_id,
+                title: Some("Renamed".to_string()),
+                body: None,
+                card_type: None,
+                refs: None,
+            },
+        ));
+        assert_eq!(state.undo_stack.len(), 2);
+
+        let inverse = state.undo_stack.last().unwrap().inverse.clone();
+        state.apply(&make_event(
+            3,
+            spec_id,
+            EventPayload::UndoApplied {
+                target_event_id: 2,
+                inverse_events: inverse,
+            },
+        ));
+
+        assert_eq!(state.cards[&card_id].title, "Original");
+        assert_eq!(
+            state.undo_stack.len(),
+            1,
+            "undo replay must not push a fresh undo entry"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be applied during undo replay")]
+    fn undo_replay_of_unsupported_event_panics() {
+        let mut state = SpecState::new();
+        let spec_id = make_spec_id();
+
+        // SpecCreated is not a valid inverse operation. Reaching the undo path
+        // with it means an undoable event was added without a matching inverse;
+        // that must fail loudly instead of silently corrupting the undo stack.
+        state.apply(&make_event(
+            1,
+            spec_id,
+            EventPayload::UndoApplied {
+                target_event_id: 0,
+                inverse_events: vec![EventPayload::SpecCreated {
+                    title: "Unexpected".to_string(),
+                    one_liner: "Not an inverse".to_string(),
+                    goal: "Fail loudly".to_string(),
+                }],
+            },
+        ));
     }
 
     #[test]
